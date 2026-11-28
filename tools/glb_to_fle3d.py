@@ -584,12 +584,17 @@ def pick_anim(js, spec):
 
 
 def build_scene(src, fps=24, frames_arg=0, anim_spec="", no_scale=False,
-                max_frames=DEFAULT_MAX_FRAMES):
+                max_frames=DEFAULT_MAX_FRAMES, clips_spec=0, clip_list=""):
     """
     Читает модель и готовит сетку с кадрами анимации.
 
-    Возвращает словарь: mesh, frames, frame_count, out_fps, duration,
-    anim_index, anim_name, anim_count.
+    anim_spec — клип по умолчанию (номер или часть имени).
+    clips_spec — сколько клипов запечь (0 — только anim_spec).
+    clip_list — список клипов через запятую: имена или номера.
+
+    Возвращает словарь: mesh, clips (список (кадры, fps, имя)),
+    frame_count, out_fps, duration, anim_index, anim_name, anim_count,
+    raw_verts, thinned.
     """
     js, binary = load_gltf(src)
     cache = {}
@@ -602,93 +607,161 @@ def build_scene(src, fps=24, frames_arg=0, anim_spec="", no_scale=False,
     if default_skin is not None:
         js["skin"] = default_skin
 
+    # --- какие клипы запекаем ---
+    anims = js.get("animations", [])
+    wanted = []
+    if anims:
+        if clip_list:
+            for part in clip_list.split(","):
+                part = part.strip()
+                if part:
+                    wanted.append(pick_anim(js, part))
+        else:
+            first = pick_anim(js, anim_spec)
+            wanted.append(first)
+            # добираем соседние клипы, если их просят
+            if clips_spec > 1:
+                for i in range(len(anims)):
+                    if len(wanted) >= clips_spec:
+                        break
+                    if i not in wanted:
+                        wanted.append(i)
+
     # --- анимация ---
     tracks = {}
     samplers = []
     duration = 0.0
-    anim_index = 0
+    anim_index = wanted[0] if wanted else 0
     anim_name = ""
-    if js.get("animations"):
-        anim_index = pick_anim(js, anim_spec)
-        anim = js["animations"][anim_index]
-        anim_name = anim.get("name") or ""
-        samplers = anim.get("samplers", [])
-        tracks = build_anim_tracks(js, anim_index)
-        for ch in anim.get("channels", []):
-            smp = samplers[ch["sampler"]]
-            times = read_accessor(js, binary, smp["input"], cache)
-            if times:
-                duration = max(duration, times[-1])
 
     parent = node_parents(js)
 
     # --- прореживание тяжёлых моделей (до скиннинга) ---
     plan, raw_verts = thin_plan(js, binary, node_indices, parent, cache=cache)
 
-    # Если длительность цикла задана кадрами — шаг времени фиксирован.
-    # Иначе растягиваем анимацию на весь цикл и пересчитываем fps,
-    # чтобы прошивка проигрывала ровно исходную длительность.
-    if frames_arg > 0:
-        frame_count = frames_arg
+    def bake(clip_index):
+        """Запекает один клип: возвращает (кадры, fps, длительность, имя)."""
+        anim = js["animations"][clip_index]
+        name = anim.get("name") or ""
+        smp_list = anim.get("samplers", [])
+        tr = build_anim_tracks(js, clip_index)
+        dur = 0.0
+        for ch in anim.get("channels", []):
+            times = read_accessor(js, binary, smp_list[ch["sampler"]]["input"], cache)
+            if times:
+                dur = max(dur, times[-1])
+
+        count = max(1, int(round(dur * fps)))
         out_fps = fps
-        time_of = lambda f: f / float(fps)
-    else:
-        frame_count = max(1, int(round(duration * fps)))
-        out_fps = fps
-        # Длинная анимация семплируется: кадры берутся равномерно по всей
-        # длительности, прошивка дорисовывает промежутки интерполяцией.
-        if max_frames > 0 and frame_count > max_frames and duration > 0.0:
-            frame_count = max_frames
-            out_fps = max(1, int(round(frame_count / duration)))
-            time_of = lambda f: (f / float(frame_count)) * duration
-        elif duration > 0.0 and frame_count > 1:
-            out_fps = max(1, int(round(frame_count / duration)))
-            time_of = lambda f: (f / float(frame_count)) * duration
+        if max_frames > 0 and count > max_frames and dur > 0.0:
+            count = max_frames
+            out_fps = max(1, int(round(count / dur)))
+            time_of = lambda f: (f / float(count)) * dur
+        elif dur > 0.0 and count > 1:
+            out_fps = max(1, int(round(count / dur)))
+            time_of = lambda f: (f / float(count)) * dur
         else:
             time_of = lambda f: 0.0
 
-    # --- базовый кадр (поза покоя) ---
-    pos0, nrm0, col0, uv0, tri0 = build_mesh(js, binary, node_indices, 0.0,
-                                              tracks, samplers, parent,
-                                              plan=plan, cache=cache)
+        pos0, _, _, _, _ = build_mesh(js, binary, node_indices, 0.0,
+                                      tr, smp_list, parent, plan=plan, cache=cache)
+        frames = []
+        if count > 1:
+            for f in range(count):
+                pf, _, _, _, _ = build_mesh(js, binary, node_indices, time_of(f),
+                                            tr, smp_list, parent,
+                                            plan=plan, cache=cache)
+                frames.append(pf)
+        return frames, out_fps, dur, name
+
+    # --- сетка (поза первого клипа) ---
+    first_frames = []
+    first_fps = fps
+    first_dur = 0.0
+    if wanted:
+        first_frames, first_fps, first_dur, anim_name = bake(wanted[0])
+    else:
+        first_frames = []
+
+    if first_frames:
+        mesh_pos = first_frames[0]
+    else:
+        mesh_pos, _, _, _, _ = build_mesh(js, binary, node_indices, 0.0,
+                                          {}, [], parent, plan=plan, cache=cache)
+
+    # цвета и индексы — из первого кадра
+    _, _, col0, uv0, tri0 = build_mesh(js, binary, node_indices, 0.0,
+                                       {}, [], parent, plan=plan, cache=cache)
 
     mesh = fle3d.Mesh()
-    mesh.positions = pos0
+    mesh.positions = mesh_pos
     mesh.triangles = tri0
     mesh.colors = col0
     mesh.uvs = uv0
-    mesh.normals = fle3d.recalc_normals(pos0, tri0)
+    mesh.normals = fle3d.recalc_normals(mesh_pos, tri0)
 
-    # --- кадры анимации ---
-    frames = []
-    if js.get("animations") and frame_count > 1:
-        for f in range(frame_count):
-            pf, _, _, _, _ = build_mesh(js, binary, node_indices, time_of(f),
-                                        tracks, samplers, parent,
-                                        plan=plan, cache=cache)
-            frames.append(pf)
+    # --- остальные клипы ---
+    clips = []
+    if wanted:
+        clips.append((first_frames, first_fps, anim_name))
+        for idx in wanted[1:]:
+            fr, cfps, dur, name = bake(idx)
+            clips.append((fr, cfps, name))
+            duration = max(duration, dur)
 
-    # --- центрирование (модель должна стоять в начале координат сцены) ---
-    fle3d.center_model(mesh, frames)
+    # --- починка вылетевших кадров ---
+    # У скелетных моделей отдельный кадр иногда уносит часть вершин
+    # далеко от тела. Из-за этого габариты раздуваются, и на матрице
+    # вместо фигуры остаётся точка.
+    frames_lists = [c[0] for c in clips]
+    frames_lists, fixed, kept = fle3d.repair_frames(frames_lists)
+    if fixed:
+        print("  repaired  : %d broken frames" % fixed)
+    if len(kept) != len(clips):
+        print("  dropped   : %d broken clips" % (len(clips) - len(kept)))
+        clips = [clips[i] for i in kept]
 
-    # --- нормализация по габаритам (по всем кадрам) ---
+    # убираем ходьбу по миру: персонаж должен остаться в центре сцены
+    frames_lists = fle3d.lock_root_motion([c[0] for c in clips], up_axis=1)
+
+    clips = [(frames_lists[i], clips[i][1], clips[i][2]) for i in range(len(clips))]
+    if clips:
+        first_frames = clips[0][0]
+        # базовая поза — первый кадр первого клипа (он же мог быть чиненым)
+        if first_frames:
+            mesh.positions = list(first_frames[0])
+            mesh.normals = fle3d.recalc_normals(mesh.positions, tri0)
+
+    # --- центрирование и нормализация по ВСЕМ клипам ---
+    all_frames = []
+    for c in clips:
+        all_frames.extend(c[0])
+    fle3d.center_model(mesh, all_frames)
     if not no_scale:
-        allpos = list(mesh.positions) + [p for fr in frames for p in fr]
+        allpos = list(mesh.positions)
+        for fr in all_frames:
+            allpos.extend(fr)
         tmp = fle3d.Mesh()
         tmp.positions = allpos
         k = fle3d.normalize_mesh(tmp)
         mesh.positions = [(p[0] * k, p[1] * k, p[2] * k) for p in mesh.positions]
-        frames = [[(p[0] * k, p[1] * k, p[2] * k) for p in fr] for fr in frames]
+        new_clips = []
+        for (fr, cfps, name) in clips:
+            new_clips.append(([[(p[0] * k, p[1] * k, p[2] * k) for p in f] for f in fr],
+                              cfps, name))
+        clips = new_clips
 
     return {
         "mesh": mesh,
-        "frames": frames,
-        "frame_count": frame_count,
-        "out_fps": out_fps,
-        "duration": duration,
+        "clips": clips,
+        "frames": first_frames,
+        "frame_count": len(first_frames),
+        "out_fps": first_fps,
+        "duration": max(first_dur, duration),
         "anim_index": anim_index,
         "anim_name": anim_name,
-        "anim_count": len(js.get("animations", [])),
+        "anim_count": len(anims),
+        "clip_indices": list(wanted),
         "raw_verts": raw_verts,
         "thinned": plan is not None,
     }
@@ -696,32 +769,36 @@ def build_scene(src, fps=24, frames_arg=0, anim_spec="", no_scale=False,
 
 def simplify_scene(scene, grid, max_tris=0):
     """
-    Возвращает (mesh, frames) с нужным уровнем упрощения.
+    Возвращает (mesh, clips) с нужным уровнем упрощения.
     Исходная сцена не меняется — можно перебрать несколько уровней.
     max_tris — жёсткий предел числа треугольников (0 — без предела).
     """
     mesh = scene["mesh"]
-    frames = scene["frames"]
+    clips = scene["clips"]
     if grid > 1:
-        mesh, frames = fle3d.decimate_cluster(mesh, grid, frames)
+        mesh, new_clips = fle3d.decimate_cluster_multi(
+            mesh, grid, [c[0] for c in clips])
+        clips = [(new_clips[i], clips[i][1], clips[i][2])
+                 for i in range(len(clips))]
     if max_tris > 0 and mesh.tri_count > max_tris:
         # список треугольников копируем: сцена должна остаться целой,
         # её переиспользуют при подборе уровня упрощения
         mesh.triangles = list(mesh.triangles)
         fle3d.limit_triangles(mesh, max_tris)
     mesh.normals = fle3d.recalc_normals(mesh.positions, mesh.triangles)
-    return mesh, frames
+    return mesh, clips
 
 
 def save_scene(scene, dst, decimate=0, loop=True):
     """
     При необходимости упрощает сетку и записывает .fle3d.
-    Возвращает (размер файла, mesh, frames).
+    Возвращает (размер файла, mesh, clips).
     """
-    mesh, frames = simplify_scene(scene, decimate)
-    size = fle3d.write_fle3d(dst, mesh, frames=frames, fps=scene["out_fps"],
+    mesh, clips = simplify_scene(scene, decimate)
+    size = fle3d.write_fle3d(dst, mesh,
+                             clips=[(c[0], c[1]) for c in clips],
                              loop=loop)
-    return size, mesh, frames
+    return size, mesh, clips
 
 
 def main():
@@ -736,21 +813,27 @@ def main():
                     help="упростить сетку: число ячеек по большей оси (12-20 -> ~800 граней)")
     ap.add_argument("--anim", default="",
                     help="клип анимации: номер или часть имени (например \"walk\")")
+    ap.add_argument("--clips", type=int, default=1,
+                    help="сколько клипов запечь в файл (до 8)")
+    ap.add_argument("--clip-list", default="",
+                    help="список клипов через запятую: имена или номера")
     args = ap.parse_args()
 
     scene = build_scene(args.source, fps=args.fps, frames_arg=args.frames,
-                        anim_spec=args.anim, no_scale=args.no_scale)
-    size, mesh, frames = save_scene(scene, args.target, decimate=args.decimate,
+                        anim_spec=args.anim, no_scale=args.no_scale,
+                        clips_spec=args.clips, clip_list=args.clip_list)
+    size, mesh, clips = save_scene(scene, args.target, decimate=args.decimate,
                                     loop=args.loop)
 
     print("done: %s" % args.target)
     print("  vertices  : %d" % mesh.vertex_count)
     print("  triangles : %d" % mesh.tri_count)
-    print("  frames    : %d @ %d fps" % (scene["frame_count"], scene["out_fps"]))
-    if scene["anim_count"]:
-        print("  clip      : %d (%s) of %d" % (scene["anim_index"],
-                                               scene["anim_name"] or "-",
-                                               scene["anim_count"]))
+    print("  clips     : %d" % len(clips))
+    for i, c in enumerate(clips):
+        print("    %d: %-42s %d frames @ %d fps" % (
+            i, (c[2] or "-")[:42], len(c[0]), c[1]))
+    if scene["anim_count"] and not args.clip_list:
+        print("  source    : %d clips available" % scene["anim_count"])
     if scene["duration"] > 0.0:
         print("  cycle     : %.2f s" % scene["duration"])
     print("  size      : %d bytes (%.0f KB)" % (size, size / 1024.0))

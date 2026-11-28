@@ -23,11 +23,28 @@ COL_DIR = 1
 # оказывается за спиной, а объект в центре сцены не разрезается.
 CROSSHAIR_COL = 24
 
+# расстояние между зрачками, мм — как SCENE_IPD_MM
+IPD_MM = 63.0
+
 
 def eye_in_cal_frame(dist_mm, eye_h_mm):
     """Положение наблюдателя — как eyeInCalFrame() в EffectScene3D.cpp."""
     ang = COL_DIR * CROSSHAIR_COL * (2 * math.pi / W)
     return (math.sin(ang) * dist_mm, eye_h_mm, math.cos(ang) * dist_mm)
+
+
+def eye_pair(dist_mm, eye_h_mm):
+    """
+    Два глаза: левый и правый, разнесённые на половину расстояния
+    между зрачками. Как eyePairInCalFrame() в EffectScene3D.cpp.
+    """
+    ang = COL_DIR * CROSSHAIR_COL * (2 * math.pi / W)
+    center = (math.sin(ang) * dist_mm, eye_h_mm, math.cos(ang) * dist_mm)
+    right = (math.cos(ang), 0.0, -math.sin(ang))
+    half = IPD_MM * 0.5
+    eye_l = tuple(center[i] - right[i] * half for i in range(3))
+    eye_r = tuple(center[i] + right[i] * half for i in range(3))
+    return eye_l, eye_r
 
 def vadd(a, b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
 def vsub(a, b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
@@ -137,8 +154,9 @@ def edge_distance(planes, face, q):
         best = min(best, dist)
     return best
 
-def render(figure, size_pct, edge_mm, body_to_scene, eye_scene):
-    S = R*size_pct/100.0
+def render(figure, size_pct, edge_mm, body_to_scene, eye_l, eye_r, zoom_pct=100.0):
+    S = R*size_pct/100.0*max(25.0, min(300.0, zoom_pct))/100.0
+    S = max(2.0, min(R*2.5, S))
     sphere = (figure == 3)
     planes = [] if sphere else {0: build_cube, 1: build_octa, 2: build_prism}[figure](S)
     row_h = H/HT
@@ -152,14 +170,30 @@ def render(figure, size_pct, edge_mm, body_to_scene, eye_scene):
             p_body = (sn*R, hh, cs*R)
             p_scene = qrot(body_to_scene, p_body)
             n_scene = qrot(body_to_scene, n_body)
-            to_eye = vsub(eye_scene, p_scene)
-            dist = vlen(to_eye)
-            if vdot(n_scene, to_eye) <= 0: continue
-            d = vmul(to_eye, -1.0/dist)
-            hit = ray_sphere(eye_scene, d, S) if sphere else convex_hit(planes, eye_scene, d)
-            if hit is None: continue
-            t, face = hit
-            q = vadd(eye_scene, vmul(d, t))
+
+            # два глаза: видно, если хотя бы один смотрит на столбец
+            to_l = vsub(eye_l, p_scene)
+            to_r = vsub(eye_r, p_scene)
+            dist_l = vlen(to_l)
+            dist_r = vlen(to_r)
+            vis_l = dist_l > 1e-3 and vdot(n_scene, to_l) > 0
+            vis_r = dist_r > 1e-3 and vdot(n_scene, to_r) > 0
+            if not vis_l and not vis_r: continue
+
+            best = None      # (глубина, t, face, d, eye, q)
+            for (eye, to_eye, dist, vis) in ((eye_l, to_l, dist_l, vis_l),
+                                             (eye_r, to_r, dist_r, vis_r)):
+                if not vis: continue
+                d = vmul(to_eye, -1.0/dist)
+                hit = ray_sphere(eye, d, S) if sphere else convex_hit(planes, eye, d)
+                if hit is None: continue
+                t, face = hit
+                depth = t - dist
+                if best is None or depth < best[0]:
+                    best = (depth, t, face, d, eye, vadd(eye, vmul(d, t)))
+            if best is None: continue
+            _, t, face, d, eye, q = best
+
             if sphere:
                 nrm = vnorm(q); lam = max(0.0, -vdot(nrm, d)); ek = max(0.0, min(1.0, ((1-lam)-0.72)/0.26))
             else:
@@ -179,29 +213,44 @@ def show(title, grid):
 
 IDENT = (1.0, 0.0, 0.0, 0.0)
 
+# пара глаз в калибровочной системе
+EYE_L, EYE_R = eye_pair(600.0, 100.0)
+
+def rot_pair(q, l, r):
+    """Переносит пару глаз в систему корпуса (как rotateInverse в прошивке)."""
+    return qrot_inv(q, l), qrot_inv(q, r)
+
 # 1) Прямо перед лампой, объект по центру
-eye = eye_in_cal_frame(600.0, 100.0)
-show("Куб, взгляд прямо, глаз на 100 мм выше центра", render(0, 55, 8, IDENT, eye))
+show("Куб, взгляд прямо, глаз на 100 мм выше центра",
+     render(0, 55, 8, IDENT, EYE_L, EYE_R))
+
+# 1a) Приближение объекта (параметр ZOOM)
+show("Куб, тот же ракурс, но ZOOM 180 %",
+     render(0, 55, 8, IDENT, EYE_L, EYE_R, zoom_pct=180.0))
 
 # 2) Взгляд сверху: глаз выше и ближе
+l2, r2 = eye_pair(450.0, 250.0)
 show("Куб, взгляд сверху (глаз 250 мм выше, 450 мм)",
-     render(0, 55, 8, IDENT, eye_in_cal_frame(450.0, 250.0)))
+     render(0, 55, 8, IDENT, l2, r2))
 
 # 3) Лампа повёрнута на 90° вокруг вертикали -> эффект 1 (гравитация):
 #    объект остаётся в мире, значит в системе корпуса он повёрнут на -90°
 yaw = qaxisangle((0,1,0), math.radians(-90))
-show("Эффект 1: лампа повёрнута на 90°, объект зафиксирован в мире", render(0, 55, 8, yaw, eye))
+show("Эффект 1: лампа повёрнута на 90°, объект зафиксирован в мире",
+     render(0, 55, 8, yaw, EYE_L, EYE_R))
 
 # 4) Эффект 2 (корпус): система сцены = корпус, глаз перемещается
+yl, yr = rot_pair(yaw, EYE_L, EYE_R)
 show("Эффект 2: лампа повёрнута на 90°, объект жёстко связан с корпусом",
-     render(0, 55, 8, IDENT, qrot_inv(yaw, eye)))
+     render(0, 55, 8, IDENT, yl, yr))
 
 # 4a) Наклон лампы вперёд на 30° — здесь режимы обязаны различаться:
 #     в эффекте 1 куб остаётся вертикальным в мире,
 #     в эффекте 2 куб наклоняется вместе с корпусом.
 pitch = qaxisangle((1,0,0), math.radians(30))
-g1 = render(0, 55, 8, pitch, eye)
-g2 = render(0, 55, 8, IDENT, qrot_inv(pitch, eye))
+pl, pr = rot_pair(pitch, EYE_L, EYE_R)
+g1 = render(0, 55, 8, pitch, EYE_L, EYE_R)
+g2 = render(0, 55, 8, IDENT, pl, pr)
 show("Эффект 1: лампа наклонена на 30°, куб остаётся вертикальным в мире", g1)
 show("Эффект 2: лампа наклонена на 30°, куб наклоняется вместе с корпусом", g2)
 print("Наклон 30°: картинки режимов %s" % ("РАЗНЫЕ (верно)" if g1 != g2 else "ОДИНАКОВЫЕ (ошибка)"))
@@ -209,20 +258,21 @@ print()
 
 # 4b) Рыскание на 45° — тоже должно давать разные картинки
 yaw45 = qaxisangle((0,1,0), math.radians(45))
-h1 = render(0, 55, 8, yaw45, eye)
-h2 = render(0, 55, 8, IDENT, qrot_inv(yaw45, eye))
+hl, hr = rot_pair(yaw45, EYE_L, EYE_R)
+h1 = render(0, 55, 8, yaw45, EYE_L, EYE_R)
+h2 = render(0, 55, 8, IDENT, hl, hr)
 print("Рыскание 45°: картинки режимов %s" % ("РАЗНЫЕ (верно)" if h1 != h2 else "ОДИНАКОВЫЕ"))
 print()
 
 # 4c) Неподвижная лампа: оба режима обязаны совпадать
-k1 = render(0, 55, 8, IDENT, eye)
-k2 = render(0, 55, 8, IDENT, eye)
+k1 = render(0, 55, 8, IDENT, EYE_L, EYE_R)
+k2 = render(0, 55, 8, IDENT, EYE_L, EYE_R)
 print("Лампа неподвижна: картинки совпадают: %s" % (k1 == k2))
 print()
 
 # 5) Прочие фигуры
 for fig, name in ((1,"Октаэдр"), (2,"Призма"), (3,"Сфера")):
-    show(name, render(fig, 55, 8, IDENT, eye))
+    show(name, render(fig, 55, 8, IDENT, EYE_L, EYE_R))
 
 # --- проверка ориентации: поворот лампы по рысканию (вокруг вертикали) ---
 print("=== Проверка оценщика ориентации ===")

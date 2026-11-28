@@ -15,9 +15,12 @@ import struct
 import math
 
 MAGIC = b"FLE3"
-VERSION = 1
+VERSION = 2
 HEADER_SIZE = 64
 VERTEX_STRIDE = 24
+
+# Размер записи таблицы клипов: смещение, число кадров, fps, резерв
+CLIP_ENTRY_SIZE = 12
 
 # Флаги заголовка
 FLAG_COLORS   = 1 << 0   # цвета вершин заполнены
@@ -92,8 +95,11 @@ def center_model(mesh, frames=None):
 
     mesh.positions = [(p[0] - cx, p[1] - cy, p[2] - cz) for p in mesh.positions]
     if frames:
-        for i, fr in enumerate(frames):
-            frames[i] = [(p[0] - cx, p[1] - cy, p[2] - cz) for p in fr]
+        # кадры правим по месту: иначе подмена элементов списка
+        # не дошла бы до клипов, которым этот список принадлежит
+        for fr in frames:
+            for i, p in enumerate(fr):
+                fr[i] = (p[0] - cx, p[1] - cy, p[2] - cz)
     return (cx, cy, cz)
 
 
@@ -120,26 +126,30 @@ def _norm(v):
     return (v[0] / l, v[1] / l, v[2] / l)
 
 
-def decimate_cluster(mesh, grid, frames=None):
+def cluster_mesh(mesh, grid):
     """
     Упрощение сетки методом кластеризации вершин.
 
     Вершины сортируются по ячейкам равномерной сетки; вершины одной ячейки
-    сливаются в одну. Вырожденные треугольники выбрасываются.
+    сливаются в одну. Вырожденные треугольники выбрасываются, дубликаты —
+    тоже (после прореживания разные треугольники могут совпасть).
 
     grid — число ячеек по наибольшей оси (16 -> примерно 800 граней).
-    frames — список кадров анимации; к ним применяется та же раскладка.
 
-    Возвращает (mesh, frames).
+    Возвращает (новая сетка, remap, members):
+      remap   — старый индекс вершины -> новый;
+      members — для каждой новой вершины список старых индексов.
     """
     if grid <= 1 or not mesh.positions:
-        return mesh, frames
+        return mesh, list(range(mesh.vertex_count)), \
+               [[i] for i in range(mesh.vertex_count)]
 
     lo, hi = mesh_bounds(mesh)
     size = [hi[i] - lo[i] for i in range(3)]
     longest = max(size)
     if longest <= 1e-9:
-        return mesh, frames
+        return mesh, list(range(mesh.vertex_count)), \
+               [[i] for i in range(mesh.vertex_count)]
     cell = longest / float(grid)
 
     mapping = {}
@@ -206,29 +216,308 @@ def decimate_cluster(mesh, grid, frames=None):
     out.triangles = new_tris
     out.normals = recalc_normals(out.positions, out.triangles)
 
-    # --- кадры анимации ---
-    # Позиции кадра усредняются по тем же кластерам, что и вершины покоя.
-    # Иначе в кадре осталось бы больше точек, чем вершин в модели
-    # (запись файла проверяет равенство длин и падает).
-    new_frames = None
-    if frames:
-        members = {}
-        for i, idx in enumerate(remap):
-            members.setdefault(idx, []).append(i)
+    members = [[] for _ in range(len(new_pos))]
+    for i, idx in enumerate(remap):
+        members[idx].append(i)
+
+    return out, remap, members
+
+
+def remap_frames(frames, remap, members):
+    """
+    Пересчитывает кадры анимации по новой разметке вершин.
+
+    Позиции усредняются по тем же кластерам, что и вершины покоя: иначе
+    в кадре осталось бы больше точек, чем вершин в модели, и запись файла
+    отклонила бы его.
+    """
+    if not frames:
+        return []
+    out = []
+    for fr in frames:
+        nf = []
+        for idx in range(len(members)):
+            ids = members[idx]
+            ax = ay = az = 0.0
+            for i in ids:
+                p = fr[i]
+                ax += p[0]; ay += p[1]; az += p[2]
+            n = float(len(ids))
+            nf.append((ax / n, ay / n, az / n))
+        out.append(nf)
+    return out
+
+
+def find_detached_props(clips, travel_ratio=0.05, gap_ratio=1.2,
+                        max_drop=0.5):
+    """
+    Ищет статичные «реквизиты», стоящие отдельно от анимированного тела.
+
+    В моделях из Sketchfab рядом с персонажем часто стоят отдельные
+    объекты: куб-платформа, мяч, сфера. Они не двигаются вместе с
+    анимацией и раздувают габариты — на матрице персонаж превращается
+    в точку, потому что масштаб считается от общего габарита.
+
+    Вершина считается «реквизитом», если она почти не двигается
+    (ход < 5 % от медианного хода) и при этом стоит дальше от тела,
+    чем его габарит.
+
+    Возвращает список индексов вершин, которые нужно выбросить.
+    """
+    frames = [fr for frs in clips for fr in frs if fr]
+    if len(frames) < 2:
+        return []
+    n = len(frames[0])
+    if n == 0:
+        return []
+
+    ref = frames[0]
+    travel = [0.0] * n
+    for fr in frames:
+        for i in range(min(n, len(fr))):
+            dx = fr[i][0] - ref[i][0]
+            dy = fr[i][1] - ref[i][1]
+            dz = fr[i][2] - ref[i][2]
+            d = dx * dx + dy * dy + dz * dz
+            if d > travel[i]:
+                travel[i] = d
+    travel = [math.sqrt(t) for t in travel]
+
+    med = median(travel)
+    if med < 1e-9:
+        return []                      # модель статична — отбрасывать нечего
+
+    static = [i for i in range(n) if travel[i] < travel_ratio * med]
+    if not static or len(static) > max_drop * n:
+        return []                      # либо нет реквизита, либо они и есть модель
+
+    moving = [i for i in range(n) if i not in set(static)]
+
+    # центр и радиус движущегося тела
+    cx = cy = cz = 0.0
+    cnt = 0
+    for fr in frames:
+        for i in moving:
+            p = fr[i]
+            cx += p[0]; cy += p[1]; cz += p[2]
+            cnt += 1
+    if not cnt:
+        return []
+    cx /= cnt; cy /= cnt; cz /= cnt
+
+    radius = 0.0
+    for fr in frames:
+        for i in moving:
+            p = fr[i]
+            d = (p[0] - cx) ** 2 + (p[1] - cy) ** 2 + (p[2] - cz) ** 2
+            if d > radius:
+                radius = d
+    radius = math.sqrt(radius)
+
+    drop = []
+    for i in static:
+        p = frames[0][i]
+        d = math.sqrt((p[0] - cx) ** 2 + (p[1] - cy) ** 2 + (p[2] - cz) ** 2)
+        if d > radius * gap_ratio:
+            drop.append(i)
+    if len(drop) > max_drop * n:
+        return []
+    return drop
+
+
+def keep_vertices(mesh, clips, drop_idx):
+    """
+    Удаляет из модели и кадров указанные вершины.
+    Треугольники с удалёнными вершинами выбрасываются, индексы
+    пересчитываются. Возвращает (mesh, новые клипы).
+    """
+    if not drop_idx:
+        return mesh, clips
+
+    n = mesh.vertex_count
+    drop = set(drop_idx)
+    keep = [i for i in range(n) if i not in drop]
+    remap = {}
+    for new, old in enumerate(keep):
+        remap[old] = new
+
+    out = Mesh()
+    out.positions = [mesh.positions[i] for i in keep]
+    out.colors = [mesh.colors[i] for i in keep] if mesh.colors else []
+    out.uvs = [mesh.uvs[i] for i in keep] if mesh.uvs else []
+    tris = []
+    for (a, b, c) in mesh.triangles:
+        if a in drop or b in drop or c in drop:
+            continue
+        tris.append((remap[a], remap[b], remap[c]))
+    out.triangles = tris
+    out.normals = recalc_normals(out.positions, tris)
+
+    new_clips = []
+    for frames in clips:
         new_frames = []
         for fr in frames:
-            nf = []
-            for idx in range(len(new_pos)):
-                ids = members[idx]
-                ax = ay = az = 0.0
-                for i in ids:
-                    p = fr[i]
-                    ax += p[0]; ay += p[1]; az += p[2]
-                n = float(len(ids))
-                nf.append((ax / n, ay / n, az / n))
-            new_frames.append(nf)
+            new_frames.append([fr[i] for i in keep] if fr else fr)
+        new_clips.append(new_frames)
+    return out, new_clips
 
+
+def blender_to_scene(points):
+    """
+    Перевод координат из Blender в систему сцены.
+
+    Blender: Z вверх, -Y вперёд. Сцена лампы: Y вверх, +Z наружу
+    (как в glTF, поэтому автономный GLB-путь ничего не меняет).
+    Формула та же, что у импортёра glTF в Blender, — обратная к ней.
+
+    Принимает и одну точку, и список точек.
+    """
+    if len(points) == 3 and isinstance(points[0], (int, float)):
+        p = points
+        return (p[0], p[2], -p[1])
+    return [(p[0], p[2], -p[1]) for p in points]
+
+
+def lock_root_motion(clips, up_axis=1):
+    """
+    Убирает «бег по миру» из анимации.
+
+    В исходниках персонаж часто ходит по сцене: за цикл анимации он
+    смещается на десятки единиц. На матрице 48x16 такой персонаж просто
+    ушёл бы за край, а модель ещё и уменьшилась бы в несколько раз.
+
+    Каждый кадр сдвигается по горизонтали в ноль — персонаж остаётся
+    в центре и играет на месте. Вертикальная ось не трогается: прыжки
+    остаются видны.
+
+    clips — список списков кадров. Возвращает новые клипы.
+    """
+    horiz = [i for i in range(3) if i != up_axis]
+    out = []
+    for frames in clips:
+        new = []
+        for fr in frames:
+            if not fr:
+                new.append(fr)
+                continue
+            shift = {}
+            for a in horiz:
+                vals = [p[a] for p in fr]
+                shift[a] = (min(vals) + max(vals)) * 0.5
+            new.append([(p[0] - shift.get(0, 0.0),
+                         p[1] - shift.get(1, 0.0),
+                         p[2] - shift.get(2, 0.0)) for p in fr])
+        out.append(new)
+    return out
+
+
+def frame_extent(points):
+    """Полуразмер габаритов набора точек (полудиагональ)."""
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    zs = [p[2] for p in points]
+    dx = (max(xs) - min(xs)) * 0.5
+    dy = (max(ys) - min(ys)) * 0.5
+    dz = (max(zs) - min(zs)) * 0.5
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def median(values):
+    v = sorted(values)
+    n = len(v)
+    if not n:
+        return 0.0
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) * 0.5
+
+
+def repair_frames(clips, factor=3.0, drop_broken=True):
+    """
+    Чинит «вылетевшие» кадры и отбрасывает совсем битые клипы.
+
+    У скелетных моделей из исходников иногда отдельные клипы уносят
+    часть вершин далеко от тела: тело осталось на месте, а ноги ушли
+    вперёд (частая беда экспорта — скелет двигается, а привязанные
+    к нему объекты нет). Из-за этого габариты модели раздуваются, и на
+    матрице остаётся одна точка вместо фигуры.
+
+    Плохим считается кадр, чей полуразмер заметно больше медианного.
+    Медиана считается по всем кадрам всех клипов сразу: иначе битый
+    клип «залаживает» собственную поломку и остаётся незамеченным.
+
+    Плохой кадр заменяется ближайшим хорошим. Если хороших кадров в
+    клипе нет — клип выбрасывается целиком.
+
+    clips — список списков кадров.
+    Возвращает (исправленные клипы, число правок, номера оставшихся клипов).
+    """
+    all_ext = []
+    for frames in clips:
+        for fr in frames:
+            if fr:
+                all_ext.append(frame_extent(fr))
+    if not all_ext:
+        return clips, 0, list(range(len(clips)))
+
+    limit = median(all_ext) * factor
+    out = []
+    kept = []
+    fixed = 0
+    for ci, frames in enumerate(clips):
+        if not frames or len(frames) < 2:
+            out.append(frames)
+            kept.append(ci)
+            continue
+        ext = [frame_extent(fr) for fr in frames]
+        good = [i for i, e in enumerate(ext) if e <= limit]
+        if not good or len(good) < len(frames) * 0.5:
+            # клип битый целиком (тело оторвалось от персонажа) —
+            # чинить его бессмысленно, выбрасываем
+            if drop_broken:
+                fixed += len(frames)
+                continue
+            good = [min(range(len(ext)), key=lambda i: ext[i])]
+        kept.append(ci)
+        if len(good) == len(frames):
+            out.append(frames)
+            continue
+        nearest = []
+        for i in range(len(frames)):
+            if i in good:
+                nearest.append(i)
+                continue
+            best = min(good, key=lambda g: min((g - i) % len(frames),
+                                               (i - g) % len(frames)))
+            nearest.append(best)
+            fixed += 1
+        out.append([list(frames[nearest[i]]) if nearest[i] != i else frames[i]
+                    for i in range(len(frames))])
+    return out, fixed, kept
+
+
+def decimate_cluster(mesh, grid, frames=None):
+    """
+    Упрощение сетки методом кластеризации вершин.
+
+    grid — число ячеек по наибольшей оси (16 -> примерно 800 граней).
+    frames — список кадров анимации; к ним применяется та же раскладка.
+
+    Возвращает (mesh, frames).
+    """
+    out, remap, members = cluster_mesh(mesh, grid)
+    new_frames = remap_frames(frames, remap, members) if frames else frames
     return out, new_frames
+
+
+def decimate_cluster_multi(mesh, grid, clips):
+    """
+    То же, но для нескольких клипов анимации: разметка вершин общая,
+    поэтому все клипы остаются согласованными между собой.
+
+    clips — список списков кадров. Возвращает (mesh, список новых клипов).
+    """
+    out, remap, members = cluster_mesh(mesh, grid)
+    new_clips = [remap_frames(fr, remap, members) if fr else fr for fr in clips]
+    return out, new_clips
 
 
 def limit_triangles(mesh, max_tris):
@@ -308,16 +597,28 @@ def _qslerp(a, b, t):
 # ---------------------------------------------------------------------------
 # Запись файла
 # ---------------------------------------------------------------------------
-def write_fle3d(path, mesh, frames=None, fps=24, loop=True,
+def write_fle3d(path, mesh, clips=None, frames=None, fps=24, loop=True,
                 model_height_mm=0.0, model_radius=None):
     """
-    Записывает модель в файл .fle3d.
+    Записывает модель в файл .fle3d (версия 2).
 
     mesh    — объект Mesh
-    frames  — список кадров анимации; каждый кадр — список позиций вершин
-              (len == mesh.vertex_count). None — статичная модель.
-    fps     — кадров в секунду
+    clips   — список клипов анимации: [(кадры, fps), ...].
+              Кадры — список списков позиций вершин (len == mesh.vertex_count).
+              clips=None и frames=... — старый вызов для одного клипа.
+    fps     — кадров в секунду (для клипа без собственного fps)
+    loop    — анимация зациклена
+
+    Версия 2 отличается от версии 1 таблицей клипов: в файле может быть
+    несколько анимаций одной модели, и лампа переключает их параметром.
     """
+    if clips is None:
+        clips = []
+        if frames:
+            clips.append((frames, fps))
+    if not clips:
+        clips = [(None, fps)]
+
     if mesh.vertex_count == 0 or mesh.tri_count == 0:
         raise ValueError("модель пустая")
     if mesh.vertex_count > MAX_VERTS:
@@ -328,7 +629,7 @@ def write_fle3d(path, mesh, frames=None, fps=24, loop=True,
     flags = 0
     if mesh.colors:
         flags |= FLAG_COLORS
-    animated = bool(frames)
+    animated = any(len(c[0]) > 1 for c in clips if c[0])
     if animated:
         flags |= FLAG_ANIMATED
     if loop:
@@ -358,21 +659,33 @@ def write_fle3d(path, mesh, frames=None, fps=24, loop=True,
     for t in mesh.triangles:
         iblock += struct.pack("<3H", t[0], t[1], t[2])
 
-    # --- блок анимации ---
-    ablock = bytearray()
-    frame_count = 1
-    if animated:
-        frame_count = len(frames)
-        for fr in frames:
-            if len(fr) != mesh.vertex_count:
+    # --- блоки кадров каждого клипа ---
+    ablocks = []
+    for (fr, cfps) in clips:
+        if not fr:
+            ablocks.append(bytearray())
+            continue
+        blk = bytearray()
+        for frame in fr:
+            if len(frame) != mesh.vertex_count:
                 raise ValueError("кадр анимации: %d вершин вместо %d"
-                                 % (len(fr), mesh.vertex_count))
-            for p in fr:
-                ablock += struct.pack("<3h", _clip_i16(p[0]), _clip_i16(p[1]), _clip_i16(p[2]))
+                                 % (len(frame), mesh.vertex_count))
+            for p in frame:
+                blk += struct.pack("<3h", _clip_i16(p[0]), _clip_i16(p[1]), _clip_i16(p[2]))
+        ablocks.append(blk)
 
     vertex_off = HEADER_SIZE
     index_off = vertex_off + len(vblock)
-    anim_off = index_off + len(iblock)
+    clip_table_off = index_off + len(iblock)
+    anim_off = clip_table_off + len(clips) * CLIP_ENTRY_SIZE
+
+    # --- таблица клипов ---
+    cblock = bytearray()
+    offset = anim_off
+    for (fr, cfps), blk in zip(clips, ablocks):
+        cblock += struct.pack("<IHHI", offset, len(fr) if fr else 0,
+                              cfps if cfps else fps, 0)
+        offset += len(blk)
 
     # --- радиус модели (половина диагонали габаритов) ---
     if model_radius is None:
@@ -382,7 +695,7 @@ def write_fle3d(path, mesh, frames=None, fps=24, loop=True,
         dz = (hi[2] - lo[2]) * 0.5
         model_radius = math.sqrt(dx * dx + dy * dy + dz * dz)
 
-    total = anim_off + len(ablock)
+    total = anim_off + sum(len(b) for b in ablocks)
 
     header = bytearray(HEADER_SIZE)
     struct.pack_into("<4s", header, 0, MAGIC)
@@ -390,22 +703,27 @@ def write_fle3d(path, mesh, frames=None, fps=24, loop=True,
     struct.pack_into("<H", header, 6, flags)
     struct.pack_into("<H", header, 8, mesh.vertex_count)
     struct.pack_into("<H", header, 10, mesh.tri_count)
-    struct.pack_into("<H", header, 12, frame_count)
-    struct.pack_into("<H", header, 14, fps)
+    # для совместимости с версией 1: параметры первого клипа
+    first_frames = clips[0][0] if clips[0][0] else []
+    struct.pack_into("<H", header, 12, len(first_frames))
+    struct.pack_into("<H", header, 14, clips[0][1] if clips[0][1] else fps)
     struct.pack_into("<H", header, 16, VERTEX_STRIDE)
-    struct.pack_into("<H", header, 18, 0)
+    struct.pack_into("<H", header, 18, len(clips))
     struct.pack_into("<I", header, 20, vertex_off)
     struct.pack_into("<I", header, 24, index_off)
     struct.pack_into("<I", header, 28, anim_off)
     struct.pack_into("<I", header, 32, total)
     struct.pack_into("<f", header, 36, model_radius)
     struct.pack_into("<f", header, 40, model_height_mm)
+    struct.pack_into("<I", header, 44, clip_table_off)
 
     with open(path, "wb") as f:
         f.write(header)
         f.write(vblock)
         f.write(iblock)
-        f.write(ablock)
+        f.write(cblock)
+        for blk in ablocks:
+            f.write(blk)
     return total
 
 
@@ -438,9 +756,10 @@ def read_fle3d(path):
 
     h = {}
     (h["version"], h["flags"], h["vertCount"], h["triCount"], h["frameCount"],
-     h["animFps"], h["vtxStride"], _) = struct.unpack_from("<8H", data, 4)
+     h["animFps"], h["vtxStride"], h["clipCount"]) = struct.unpack_from("<8H", data, 4)
     (h["vertexOffset"], h["indexOffset"], h["animOffset"], h["totalSize"],
      h["modelRadius"], h["modelHeightMm"]) = struct.unpack_from("<IIIIff", data, 20)
+    h["clipTableOffset"] = struct.unpack_from("<I", data, 44)[0]
 
     verts = []
     for i in range(h["vertCount"]):
@@ -458,19 +777,38 @@ def read_fle3d(path):
         off = h["indexOffset"] + i * 6
         tris.append(struct.unpack_from("<3H", data, off))
 
-    frames = []
-    if h["frameCount"] > 1:
-        for f in range(h["frameCount"]):
-            base = h["animOffset"] + f * h["vertCount"] * 6
-            fr = []
-            for i in range(h["vertCount"]):
-                p = struct.unpack_from("<3h", data, base + i * 6)
-                fr.append((float(p[0]), float(p[1]), float(p[2])))
-            frames.append(fr)
+    # --- клипы анимации ---
+    clips = []
+    if h["clipCount"] and h["clipTableOffset"]:
+        for i in range(h["clipCount"]):
+            off = h["clipTableOffset"] + i * CLIP_ENTRY_SIZE
+            (aoff, fcount, cfps, _) = struct.unpack_from("<IHHI", data, off)
+            frames = []
+            for f in range(fcount):
+                base = aoff + f * h["vertCount"] * 6
+                fr = []
+                for k in range(h["vertCount"]):
+                    p = struct.unpack_from("<3h", data, base + k * 6)
+                    fr.append((float(p[0]), float(p[1]), float(p[2])))
+                frames.append(fr)
+            clips.append({"frames": frames, "fps": cfps})
+    else:
+        # версия 1: единственный клип в блоке animOffset
+        frames = []
+        if h["frameCount"] > 1:
+            for f in range(h["frameCount"]):
+                base = h["animOffset"] + f * h["vertCount"] * 6
+                fr = []
+                for k in range(h["vertCount"]):
+                    p = struct.unpack_from("<3h", data, base + k * 6)
+                    fr.append((float(p[0]), float(p[1]), float(p[2])))
+                frames.append(fr)
+        clips.append({"frames": frames, "fps": h["animFps"]})
 
     h["vertices"] = verts
     h["triangles"] = tris
-    h["frames"] = frames
+    h["clips"] = clips
+    h["frames"] = clips[0]["frames"] if clips else []
     h["fileSize"] = len(data)
     return h
 
@@ -485,7 +823,9 @@ if __name__ == "__main__":
     print("flags        : 0x%04X" % info["flags"])
     print("vertices     : %d" % info["vertCount"])
     print("triangles    : %d" % info["triCount"])
-    print("frames       : %d @ %d fps" % (info["frameCount"], info["animFps"]))
+    print("clips        : %d" % len(info["clips"]))
+    for i, c in enumerate(info["clips"]):
+        print("  clip %d     : %d frames @ %d fps" % (i, len(c["frames"]), c["fps"]))
     print("vertex stride: %d" % info["vtxStride"])
     print("model radius : %.1f ед." % info["modelRadius"])
     print("file size    : %d байт" % info["fileSize"])

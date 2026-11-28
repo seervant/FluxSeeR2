@@ -34,13 +34,33 @@ COL_DIR = 1
 # не разрезается пополам.
 CROSSHAIR_COL = 24
 
+# расстояние между зрачками, мм — как SCENE_IPD_MM
+IPD_MM = 63.0
+
 # значения по умолчанию — как в Config.h
 DEF_SIZE_PCT = 55.0
+DEF_ZOOM_PCT = 100.0
 DEF_EYE_H_MM = 100.0
 DEF_DIST_MM = 600.0
 DEF_EDGE_MM = 8.0
 
 EDGE_FADE = 1.5
+
+
+def eye_pair(dist_mm, eye_h_mm):
+    """
+    Две точки наблюдения: левый и правый глаз.
+    Так же, как eyePairInCalFrame() в firmware/src/EffectScene3D.cpp.
+    """
+    ang = COL_DIR * CROSSHAIR_COL * (2 * math.pi / W)
+    center = (math.sin(ang) * dist_mm, eye_h_mm, math.cos(ang) * dist_mm)
+    right = (math.cos(ang), 0.0, -math.sin(ang))
+    half = IPD_MM * 0.5
+    eye_l = (center[0] - right[0] * half, center[1] - right[1] * half,
+             center[2] - right[2] * half)
+    eye_r = (center[0] + right[0] * half, center[1] + right[1] * half,
+             center[2] + right[2] * half)
+    return eye_l, eye_r
 
 
 def vsub(a, b):
@@ -83,15 +103,22 @@ def ray_tri(o, d, a, b, c):
     return (t, u, v)
 
 
-def render(model, frame, eye, size_pct, edge_mm=DEF_EDGE_MM):
+def render(model, frame, eye_l, eye_r, size_pct, zoom_pct=100.0,
+           edge_mm=DEF_EDGE_MM, clip=0):
     """
     Отрисовка модели на матрице. Формулы повторяют renderModel()
     из firmware/src/Scene3D.cpp.
 
     Возвращает (grid, colors) — символы и цвета пикселей.
     """
-    if model["frameCount"] > 1:
-        pos = model["frames"][min(frame, model["frameCount"] - 1)]
+    clips = model.get("clips") or []
+    if clips:
+        clip = min(clip, len(clips) - 1)
+        frames = clips[clip]["frames"]
+        if frames:
+            pos = frames[min(frame, len(frames) - 1)]
+        else:
+            pos = [(v["pos"][0], v["pos"][1], v["pos"][2]) for v in model["vertices"]]
     else:
         pos = [(v["pos"][0], v["pos"][1], v["pos"][2]) for v in model["vertices"]]
 
@@ -102,6 +129,8 @@ def render(model, frame, eye, size_pct, edge_mm=DEF_EDGE_MM):
         return ([[" "] * W for _ in range(HT)],
                 [[(0, 0, 0)] * W for _ in range(HT)])
     radius_mm = R * max(5.0, min(100.0, size_pct)) / 100.0
+    radius_mm *= max(25.0, min(300.0, zoom_pct)) / 100.0
+    radius_mm = max(5.0, min(R * 2.5, radius_mm))
     scale = radius_mm / radius_units
 
     pos_mm = [(p[0] * scale, p[1] * scale, p[2] * scale) for p in pos]
@@ -120,23 +149,34 @@ def render(model, frame, eye, size_pct, edge_mm=DEF_EDGE_MM):
         for y in range(HT):
             hh = (y + 0.5) * row_h - H * 0.5
             p_body = (sn * R, hh, cs * R)
-            to_eye = vsub(eye, p_body)
-            dist = math.sqrt(vdot(to_eye, to_eye))
-            if dist < 1e-3:
+
+            # --- два глаза: видно, если хотя бы один смотрит на столбец ---
+            to_l = vsub(eye_l, p_body)
+            to_r = vsub(eye_r, p_body)
+            dist_l = math.sqrt(vdot(to_l, to_l))
+            dist_r = math.sqrt(vdot(to_r, to_r))
+            vis_l = dist_l > 1e-3 and vdot(n_body, to_l) > 0
+            vis_r = dist_r > 1e-3 and vdot(n_body, to_r) > 0
+            if not vis_l and not vis_r:
                 continue
-            if vdot(n_body, to_eye) <= 0:
-                continue
-            d = (-to_eye[0] / dist, -to_eye[1] / dist, -to_eye[2] / dist)
 
             best = None
-            for (a, b, c, idx) in tris:
-                hit = ray_tri(eye, d, a, b, c)
-                if hit and (best is None or hit[0] < best[0]):
-                    best = (hit[0], hit[1], hit[2], a, b, c, idx)
+            for (eye, to_eye, dist, vis) in ((eye_l, to_l, dist_l, vis_l),
+                                             (eye_r, to_r, dist_r, vis_r)):
+                if not vis:
+                    continue
+                dirv = (-to_eye[0] / dist, -to_eye[1] / dist, -to_eye[2] / dist)
+                for (a, b, c, idx) in tris:
+                    hit = ray_tri(eye, dirv, a, b, c)
+                    if not hit:
+                        continue
+                    depth = hit[0] - dist
+                    if best is None or depth < best[0]:
+                        best = (depth, hit[1], hit[2], a, b, c, idx, dirv, eye)
             if best is None:
                 continue
 
-            t, u, v, a, b, c, idx = best
+            _, u, v, a, b, c, idx, dirv, eye = best
             e1 = vsub(b, a)
             e2 = vsub(c, a)
             cr = vcross(e1, e2)
@@ -145,13 +185,15 @@ def render(model, frame, eye, size_pct, edge_mm=DEF_EDGE_MM):
                 continue
             nrm = (cr[0] / length, cr[1] / length, cr[2] / length)
 
-            lambert = -vdot(nrm, d)
+            lambert = -vdot(nrm, dirv)
             if lambert < 0.0:
                 lambert = 0.0
             shade = 0.16 + 0.84 * lambert
 
-            # воздушная перспектива — как в прошивке
-            depth = max(0.0, min(1.0, (t - 380.0) / 420.0))
+            # воздушная перспектива — как в прошивке.
+            # best[0] уже в миллиметрах (позиции переведены через scale выше),
+            # поэтому дополнительно умножать на scale не нужно.
+            depth = max(0.0, min(1.0, (best[0] - 380.0) / 420.0))
             shade *= (1.0 - 0.20 * depth)
 
             # расстояние до ребра треугольника
@@ -209,19 +251,24 @@ def main():
     ap.add_argument("--dist", type=float, default=DEF_DIST_MM)
     ap.add_argument("--size", type=float, default=DEF_SIZE_PCT,
                     help="размер модели, %% от радиуса корпуса (5..100)")
+    ap.add_argument("--zoom", type=float, default=DEF_ZOOM_PCT,
+                    help="приближение объекта, %% от базового размера (25..300)")
     ap.add_argument("--edge", type=float, default=DEF_EDGE_MM,
                     help="ширина подсветки рёбер, мм")
+    ap.add_argument("--clip", type=int, default=0, help="клип анимации")
+    ap.add_argument("--mono", action="store_true", help="без второго глаза")
     args = ap.parse_args()
 
     model = fle3d.read_fle3d(args.model)
-    # Наблюдатель — напротив столбца с прицелом (как eyeInCalFrame
-    # в firmware/src/EffectScene3D.cpp)
-    ang = COL_DIR * CROSSHAIR_COL * (2 * math.pi / W)
-    eye = (math.sin(ang) * args.dist, args.eye_h, math.cos(ang) * args.dist)
+    eye_l, eye_r = eye_pair(args.dist, args.eye_h)
+    if args.mono:
+        eye_r = eye_l
 
-    grid, colors = render(model, args.frame, eye, args.size, args.edge)
-    print("=== %s, frame %d, size %d%% ===" % (os.path.basename(args.model),
-                                               args.frame, args.size))
+    grid, colors = render(model, args.frame, eye_l, eye_r, args.size,
+                          args.zoom, args.edge, args.clip)
+    print("=== %s, frame %d, size %d%%, zoom %d%%, clip %d ===" % (
+        os.path.basename(args.model), args.frame, args.size, args.zoom,
+        args.clip))
     for row in grid:
         print("|" + "".join(row) + "|")
     print()

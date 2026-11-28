@@ -54,6 +54,10 @@ PANELS = [
     ("theia_prime_f_-_the_black_hole", "theia"),
 ]
 
+# демонстрация приближения: одна модель при разных значениях ZOOM
+ZOOM_STEPS = [50, 75, 100, 150, 200, 250]
+ZOOM_MODEL = "mario"
+
 SCALE = 4          # во сколько раз увеличиваем пиксель матрицы
 GAP = 4            # зазор между пан��лями
 HEADER = 18        # полоса сверху под номер
@@ -99,7 +103,16 @@ def main():
     ap.add_argument("--out", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "models", "montage.png"))
     ap.add_argument("--size", type=float, default=100.0)
+    ap.add_argument("--zoom", type=float, default=100.0)
+    ap.add_argument("--demo", default="models", choices=["models", "zoom"],
+                    help="models — подборка моделей, zoom — одна модель при разном ZOOM")
     args = ap.parse_args()
+
+    if args.demo == "zoom":
+        PANELS[:] = [(ZOOM_MODEL, "z%d" % z) for z in ZOOM_STEPS]
+        ZOOMS = dict(zip([p[0] for p in PANELS], ZOOM_STEPS))
+    else:
+        ZOOMS = {}
 
     cell_w = 48 * SCALE
     cell_h = 16 * SCALE
@@ -121,7 +134,9 @@ def main():
 
         m = fle3d.read_fle3d(path)
         frame = m["frameCount"] // 2
-        grid, colors = R.render(m, frame, (0.0, 100.0, -600.0), args.size)
+        eye_l, eye_r = R.eye_pair(600.0, 100.0)
+        zoom = ZOOMS.get(fname, args.zoom)
+        grid, colors = R.render(m, frame, eye_l, eye_r, args.size, zoom)
 
         px = (i % COLS) * (panel_w + GAP) + GAP
         py = (i // COLS) * (panel_h + GAP) + GAP

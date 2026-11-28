@@ -20,7 +20,8 @@ folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
 files = sorted(glob.glob(os.path.join(folder, "*.fle3d")))
 print("checking %d files in %s" % (len(files), folder))
 print("")
-print("%-42s %6s %6s %6s %6s  %s" % ("file", "verts", "tris", "frames", "pixels", "note"))
+print("%-42s %6s %6s %6s %6s %4s  %s" % ("file", "verts", "tris", "frames", "pixels",
+                                          "clips", "note"))
 print("-" * 92)
 
 bad = []
@@ -36,13 +37,16 @@ for path in files:
 
         # кадр из середины цикла
         frame = m["frameCount"] // 2
-        grid, colors = R.render(m, frame, (0.0, 100.0, -600.0), 100.0)
+        eye_l, eye_r = R.eye_pair(600.0, 100.0)
+        grid, colors = R.render(m, frame, eye_l, eye_r, 100.0)
         lit = sum(1 for row in grid for ch in row if ch != " ")
 
         note = ""
-        if m["frameCount"] > 1 and len(m["frames"]) != m["frameCount"]:
-            note = "BAD FRAMES"
-            bad.append((name, "bad frames"))
+        if m["version"] >= 2:
+            for c in m["clips"]:
+                if len(c["frames"]) > 1 and len(c["frames"][0]) != m["vertCount"]:
+                    note = "BAD FRAMES"
+                    bad.append((name, "bad frames"))
         if lit < 3:
             note = "almost empty"
             bad.append((name, "almost empty"))
@@ -51,8 +55,9 @@ for path in files:
         if m["triCount"] > 800:
             note = (note + " ").strip() + "too many tris"
 
-        print("%-42s %6d %6d %6d %6d  %s" % (
-            name, m["vertCount"], m["triCount"], m["frameCount"], lit, note))
+        print("%-42s %6d %6d %6d %6d %4d  %s" % (
+            name, m["vertCount"], m["triCount"], m["frameCount"], lit,
+            len(m["clips"]), note))
     except Exception as e:
         bad.append((name, str(e)))
         print("%-42s  ERROR: %s" % (name, e))
