@@ -118,27 +118,32 @@ static const int16_t DEF_LAVA[] = {
 // Эффект 9 — 3D-сцена, привязанная к корпусу
 // Набор параметров одинаковый: отличается только логика привязки.
 // FIGURE — тип фигуры (или MODEL — модель с SD-карты), MODEL — номер файла,
-// SIZE — размер в % от радиуса корпуса, EDGE — ширина подсветки рёбер (мм),
-// DIST — расстояние до наблюдателя (мм), EYE H — высота наблюдателя (мм).
+// SIZE — размер в % от радиуса корпуса, ZOOM — приближение объекта в %,
+// EDGE — ширина подсветки рёбер (мм), DIST — расстояние до наблюдателя (мм),
+// EYE H — высота наблюдателя (мм), CLIP — клип анимации модели.
 const ParamSpec PARAMS_SCENE_GRAV[] = {
   { "BRIGHT",  1,   16, PK_BRIGHTNESS, 0 },
   { "FIGURE",  0,    4, PK_FIGURE,     PF_WRAP },
   { "MODEL",   0,   15, PK_MODEL,      0 },
   { "SIZE",   10,  100, PK_PERCENT,    0 },
+  { "ZOOM",   25,  300, PK_PERCENT,    0 },
   { "COLOR",   1,   64, PK_COLOR,      PF_WRAP },
   { "EDGE",    0,   20, PK_SCALE,      0 },
   { "DIST",  300,  900, PK_SCALE,      0 },
   { "EYE H",   0,  400, PK_SCALE,      0 },
+  { "CLIP",    0,    7, PK_CLIP,       0 },
 };
 static const int16_t DEF_SCENE_GRAV[] = {
   8,    // BRIGHT
   0,    // FIGURE: куб
   0,    // MODEL: первая модель в списке
   55,   // SIZE: 55 % от радиуса корпуса
+  100,  // ZOOM: без приближения
   1,    // COLOR
   8,    // EDGE: 8 мм
   600,  // DIST: вытянутая рука
   100,  // EYE H: 100 мм над центром лампы
+  0,    // CLIP: первый клип анимации
 };
 
 const ParamSpec PARAMS_SCENE_BODY[] = {
@@ -146,20 +151,24 @@ const ParamSpec PARAMS_SCENE_BODY[] = {
   { "FIGURE",  0,    4, PK_FIGURE,     PF_WRAP },
   { "MODEL",   0,   15, PK_MODEL,      0 },
   { "SIZE",   10,  100, PK_PERCENT,    0 },
+  { "ZOOM",   25,  300, PK_PERCENT,    0 },
   { "COLOR",   1,   64, PK_COLOR,      PF_WRAP },
   { "EDGE",    0,   20, PK_SCALE,      0 },
   { "DIST",  300,  900, PK_SCALE,      0 },
   { "EYE H",   0,  400, PK_SCALE,      0 },
+  { "CLIP",    0,    7, PK_CLIP,       0 },
 };
 static const int16_t DEF_SCENE_BODY[] = {
   8,    // BRIGHT
   0,    // FIGURE: куб
   0,    // MODEL
   55,   // SIZE
+  100,  // ZOOM
   1,    // COLOR
   8,    // EDGE
   600,  // DIST
   100,  // EYE H
+  0,    // CLIP
 };
 
 // ---------------------------------------------------------------------------
@@ -291,6 +300,13 @@ const char* paramsDisplayText(uint8_t effect, uint8_t param) {
   }
   if (sp->kind == PK_MODEL) {
     return model3dName((uint8_t)v);
+  }
+  if (sp->kind == PK_CLIP) {
+    // показываем, сколько клипов в файле: "2/4"
+    static char buf[8];
+    uint8_t total = model3dClipCount();
+    snprintf(buf, sizeof(buf), "%d/%d", v, total);
+    return buf;
   }
   return "";
 }

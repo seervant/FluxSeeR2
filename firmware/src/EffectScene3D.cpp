@@ -44,6 +44,7 @@ static void sceneReadParams(uint8_t eff, SceneOptions& opt,
   opt.sizePct = (float)constrain(paramsValue(eff, SCENE_P_SIZE), 5, 100);
   opt.hue     = (uint8_t)paramsRealValue(eff, SCENE_P_COLOR);
   opt.edgeMm  = (float)constrain(paramsValue(eff, SCENE_P_EDGE), 0, 30);
+  opt.zoomPct = (float)constrain(paramsValue(eff, SCENE_P_ZOOM), 25, 300);
 
   distMm = (float)constrain(paramsValue(eff, SCENE_P_DIST), 200, 1200);
   eyeHmm = (float)constrain(paramsValue(eff, SCENE_P_EYEH), -200, 600);
@@ -70,7 +71,10 @@ static void scenePrepareModel(uint8_t eff) {
   }
 
   if (model3dLoadedIndex() == want) {
-    // модель уже загружена — только двигаем анимацию
+    // модель уже загружена — переключаем клип и двигаем анимацию
+    uint8_t clip = (uint8_t)constrain(paramsValue(eff, SCENE_P_CLIP), 0,
+                                      MODEL_MAX_CLIPS - 1);
+    model3dSetClip(clip);
     model3dSetTime((float)millis() * 0.001f);
     return;
   }
@@ -84,11 +88,28 @@ static void scenePrepareModel(uint8_t eff) {
 // Азимут задан столбцом с «прицелом»: во время калибровки пользователь
 // поворачивает лампу так, чтобы прицел смотрел в глаза, поэтому именно
 // этот столбец указывает на наблюдателя.
+//
+// У человека два глаза, разнесённые примерно на 63 мм, поэтому считаются
+// две точки: левая и правая. Рендер идёт из обеих, и видимой оказывается
+// та поверхность, что ближе к поверхности цилиндра.
+//
+// Направление вправо от наблюдателя: right = forward x up, где forward —
+// от наблюдателя к оси лампы.
 // ---------------------------------------------------------------------------
-static Vec3 eyeInCalFrame(float distMm, float eyeHmm) {
+static void eyePairInCalFrame(float distMm, float eyeHmm, Vec3& eyeL, Vec3& eyeR) {
   float ang = (float)SCENE_COL_DIR * (float)SCENE_CROSSHAIR_COL *
               (2.0f * PI / (float)MATRIX_WIDTH);
-  return Vec3(sinf(ang) * distMm, eyeHmm, cosf(ang) * distMm);
+  Vec3 center(sinf(ang) * distMm, eyeHmm, cosf(ang) * distMm);
+
+#if SCENE_BINOCULAR
+  Vec3 right(cosf(ang), 0.0f, -sinf(ang));
+  float half = SCENE_IPD_MM * 0.5f;
+  eyeL = center - right * half;
+  eyeR = center + right * half;
+#else
+  eyeL = center;
+  eyeR = center;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -105,9 +126,10 @@ void renderEffect_SceneGravity() {
   // Система сцены = калибровочная (мировая): объект и наблюдатель в ней
   // неподвижны, а корпус лампы поворачивается.
   const Quat bodyToScene = orientationRel();
-  const Vec3  eyeScene   = eyeInCalFrame(distMm, eyeHmm);
+  Vec3 eyeL, eyeR;
+  eyePairInCalFrame(distMm, eyeHmm, eyeL, eyeR);
 
-  scene3dRender(opt, bodyToScene, eyeScene);
+  scene3dRender(opt, bodyToScene, eyeL, eyeR);
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +146,11 @@ void renderEffect_SceneBody() {
   // Система сцены = система корпуса: объект неподвижен в ней,
   // а наблюдатель перемещается при повороте лампы.
   const Quat bodyToScene;                              // тождественный поворот
-  const Vec3  eyeScene = orientationRel().rotateInverse(eyeInCalFrame(distMm, eyeHmm));
+  Vec3 eyeL, eyeR;
+  eyePairInCalFrame(distMm, eyeHmm, eyeL, eyeR);
+  const Quat bodyToCal = orientationRel();
+  eyeL = bodyToCal.rotateInverse(eyeL);
+  eyeR = bodyToCal.rotateInverse(eyeR);
 
-  scene3dRender(opt, bodyToScene, eyeScene);
+  scene3dRender(opt, bodyToScene, eyeL, eyeR);
 }

@@ -214,8 +214,13 @@ static CRGB hueShift(CRGB c, uint8_t shift) {
 // в сетке треугольников (BVH внутри Model3D). Цвет берётся из вершин
 // с интерполяцией по барицентрическим координатам, рёбра подсвечиваются
 // по расстоянию до края треугольника.
+//
+// Рендер идёт из двух глаз (левый и правый): для каждого столбца ищется
+// пересечение из каждого глаза, и выигрывает та поверхность, что ближе
+// к поверхности цилиндра. Иначе картинка «плыла» бы при повороте головы.
 // ---------------------------------------------------------------------------
-static void renderModel(const SceneOptions& opt, const Quat& bodyToScene, const Vec3& eyeScene) {
+static void renderModel(const SceneOptions& opt, const Quat& bodyToScene,
+                        const Vec3& eyeL, const Vec3& eyeR) {
   if (!model3dLoaded()) return;
 
   const float R      = SCENE_CYL_RADIUS_MM;
@@ -223,13 +228,17 @@ static void renderModel(const SceneOptions& opt, const Quat& bodyToScene, const 
   const float rowH   = H / (float)MATRIX_HEIGHT;
   const float colAng = 2.0f * PI / (float)MATRIX_WIDTH;
 
-  // Радиус модели в мм (параметр SIZE) и перевод единиц модели в миллиметры
+  // Радиус модели в мм (параметр SIZE и приближение ZOOM) и перевод
+  // единиц модели в миллиметры
   float radiusMm = R * constrain(opt.sizePct, 5.0f, 100.0f) / 100.0f;
+  radiusMm *= constrain(opt.zoomPct, 25.0f, 300.0f) / 100.0f;
+  radiusMm = constrain(radiusMm, 5.0f, R * 2.5f);
   float radiusUnits = model3dRadius();
   if (radiusUnits <= 0.0f) return;
   float scale = radiusMm / radiusUnits;
 
-  Vec3 eyeUnits = eyeScene / scale;
+  Vec3 eyeUnitsL = eyeL / scale;
+  Vec3 eyeUnitsR = eyeR / scale;
 
   const float edgeWidth = opt.edgeMm;
   const float edgeFade  = 1.5f;
@@ -246,18 +255,40 @@ static void renderModel(const SceneOptions& opt, const Quat& bodyToScene, const 
       Vec3 pScene = bodyToScene.rotate(pBody);
       Vec3 nScene = bodyToScene.rotate(nBody);
 
-      Vec3 toEye = eyeScene - pScene;
-      float dist = toEye.length();
-      if (dist < 1e-3f) continue;
-      if (nScene.dot(toEye) <= 0.0f) continue;
+      // --- два глаза: видно, если хотя бы один смотрит на этот столбец ---
+      Vec3 toL = eyeL - pScene;
+      Vec3 toR = eyeR - pScene;
+      float distL = toL.length();
+      float distR = toR.length();
+      bool visL = (distL > 1e-3f) && (nScene.dot(toL) > 0.0f);
+      bool visR = (distR > 1e-3f) && (nScene.dot(toR) > 0.0f);
+      if (!visL && !visR) continue;
 
-      Vec3 dir = (toEye * -1.0f) / dist;      // от наблюдателя вглубь сцены
+      Vec3 dirL = (toL * -1.0f) / distL;
+      Vec3 dirR = (toR * -1.0f) / distR;
 
-      ModelHit hit = model3dCast(eyeUnits, dir);
-      if (!hit.hit) continue;
+      ModelHit hL, hR;
+      if (visL) hL = model3dCast(eyeUnitsL, dirL);
+      if (visR) hR = model3dCast(eyeUnitsR, dirR);
 
+      // Выбираем поверхность, ближайшую к поверхности цилиндра:
+      // глубина считается от точки входа луча в цилиндр.
+      // hit.t — в единицах модели, приводим к миллиметрам, иначе
+      // сравнение с distL (мм) бессмысленно.
+      bool useL = false;
+      if (hL.hit && hR.hit) {
+        float dL = hL.t * scale - distL;
+        float dR = hR.t * scale - distR;
+        useL = (dL <= dR);
+      } else if (hL.hit) {
+        useL = true;
+      } else if (!hR.hit) {
+        continue;
+      }
+
+      ModelHit hit = useL ? hL : hR;
+      Vec3 dir = useL ? dirL : dirR;
       float tMm = hit.t * scale;
-      Vec3 q = eyeScene + dir * tMm;
 
       // Треугольник и его вершины (в единицах модели)
       uint16_t i0, i1, i2;
@@ -325,10 +356,11 @@ static void renderModel(const SceneOptions& opt, const Quat& bodyToScene, const 
 // ---------------------------------------------------------------------------
 // Основная отрисовка
 // ---------------------------------------------------------------------------
-void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene, const Vec3& eyeScene) {
+void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene,
+                   const Vec3& eyeL, const Vec3& eyeR) {
   // Модель с SD-карты — отдельный путь
   if (opt.figure == SCENE_FIG_MODEL) {
-    renderModel(opt, bodyToScene, eyeScene);
+    renderModel(opt, bodyToScene, eyeL, eyeR);
     return;
   }
 
@@ -337,8 +369,10 @@ void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene, const Vec3&
   const float rowH   = H / (float)MATRIX_HEIGHT;
   const float colAng = 2.0f * PI / (float)MATRIX_WIDTH;
 
-  // Полуразмер объекта
+  // Полуразмер объекта: SIZE в % от радиуса корпуса и приближение ZOOM
   float S = R * constrain(opt.sizePct, 5.0f, 100.0f) / 100.0f;
+  S *= constrain(opt.zoomPct, 25.0f, 300.0f) / 100.0f;
+  S = constrain(S, 2.0f, R * 2.5f);
 
   // Фигура
   SceneShape sh;
@@ -366,26 +400,61 @@ void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene, const Vec3&
       Vec3 pScene = bodyToScene.rotate(pBody);
       Vec3 nScene = bodyToScene.rotate(nBody);
 
-      Vec3 toEye = eyeScene - pScene;
-      float dist = toEye.length();
-      if (dist < 1e-3f) continue;
+      // --- два глаза ---
+      Vec3 toL = eyeL - pScene;
+      Vec3 toR = eyeR - pScene;
+      float distL = toL.length();
+      float distR = toR.length();
+      bool visL = (distL > 1e-3f) && (nScene.dot(toL) > 0.0f);
+      bool visR = (distR > 1e-3f) && (nScene.dot(toR) > 0.0f);
+      if (!visL && !visR) continue;
 
-      // Столбец виден, только если его нормаль смотрит на наблюдателя
-      if (nScene.dot(toEye) <= 0.0f) continue;
-
-      Vec3 dir = (toEye * -1.0f) / dist;   // от наблюдателя вглубь сцены
+      Vec3 dirL = (toL * -1.0f) / distL;   // от наблюдателя вглубь сцены
+      Vec3 dirR = (toR * -1.0f) / distR;
 
       float t = 0.0f;
       uint8_t face = 0xFF;
-      bool hit;
-      if (isSphere) {
-        hit = raySphere(eyeScene, dir, S, t);
-      } else {
-        hit = convexHit(sh, eyeScene, dir, t, face);
+      Vec3 dir = dirL;
+      Vec3 eye = eyeL;
+      bool hit = false;
+
+      if (visL) {
+        if (isSphere) {
+          hit = raySphere(eyeL, dirL, S, t);
+        } else {
+          hit = convexHit(sh, eyeL, dirL, t, face);
+        }
+      }
+      if (visR) {
+        float tR = 0.0f;
+        uint8_t faceR = 0xFF;
+        bool hitR;
+        if (isSphere) {
+          hitR = raySphere(eyeR, dirR, S, tR);
+        } else {
+          hitR = convexHit(sh, eyeR, dirR, tR, faceR);
+        }
+        if (hitR) {
+          if (!hit) {
+            hit = true;
+            t = tR;
+            face = faceR;
+            dir = dirR;
+            eye = eyeR;
+          } else {
+            // выбираем поверхность, ближайшую к поверхности цилиндра
+            if ((tR - distR) < (t - distL)) {
+              t = tR;
+              face = faceR;
+              dir = dirR;
+              eye = eyeR;
+            }
+          }
+        }
       }
       if (!hit) continue;
 
-      Vec3 q = eyeScene + dir * t;
+      Vec3 q = eye + dir * t;
 
       // Нормаль грани в системе сцены
       Vec3 nrm;

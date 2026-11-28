@@ -27,6 +27,13 @@ static uint32_t g_indexOffset = 0;
 static uint32_t g_animOffset = 0;
 static float    g_modelRadius = 1.0f;
 
+// --- Клипы анимации (формат .fle3d v2) ---
+static uint8_t  g_clipCount = 0;
+static uint8_t  g_clipIndex = 0;
+static uint32_t g_clipOffset[MODEL_MAX_CLIPS];   // смещение блока кадров
+static uint16_t g_clipFrames[MODEL_MAX_CLIPS];   // число кадров
+static uint16_t g_clipFps[MODEL_MAX_CLIPS];      // кадров в секунду
+
 // Рабочие буферы в PSRAM
 static Vec3*    g_pos = nullptr;       // позиции вершин текущего кадра
 static CRGB*    g_col = nullptr;       // цвета вершин
@@ -134,6 +141,8 @@ void model3dUnload() {
   g_frameCount = 0;
   g_bvhCount = 0;
   g_loadedIndex = 0xFF;
+  g_clipCount = 0;
+  g_clipIndex = 0;
 }
 
 bool model3dLoaded() { return g_file != nullptr && g_triCount > 0; }
@@ -187,7 +196,7 @@ bool model3dLoad(uint8_t index) {
   // --- заголовок ---
   if (memcmp(g_file, "FLE3", 4) != 0) { model3dUnload(); g_loadMs = millis() - t0; return false; }
   uint16_t version = rdU16(g_file + 4);
-  if (version != 1) { model3dUnload(); g_loadMs = millis() - t0; return false; }
+  if (version != 1 && version != 2) { model3dUnload(); g_loadMs = millis() - t0; return false; }
 
   g_vertCount   = rdU16(g_file + 8);
   g_triCount    = rdU16(g_file + 10);
@@ -210,9 +219,39 @@ bool model3dLoad(uint8_t index) {
     g_loadMs = millis() - t0;
     return false;
   }
-  if (g_frameCount > 1 &&
-      g_animOffset + (uint32_t)g_frameCount * g_vertCount * 6 > size) {
-    g_frameCount = 1;                 // анимация обрезана — работаем без неё
+
+  // --- клипы анимации ---
+  // Версия 1: единственный клип, параметры в заголовке.
+  // Версия 2: таблица клипов со смещением, числом кадров и fps у каждого.
+  g_clipCount = 0;
+  g_clipIndex = 0;
+  if (version >= 2) {
+    uint16_t count = rdU16(g_file + 18);
+    uint32_t table  = rdU32(g_file + 44);
+    if (count > MODEL_MAX_CLIPS) count = MODEL_MAX_CLIPS;
+    for (uint16_t c = 0; c < count; c++) {
+      uint32_t eoff = table + (uint32_t)c * 12;
+      if (eoff + 12 > size) break;
+      uint32_t aoff  = rdU32(g_file + eoff);
+      uint16_t fcount = rdU16(g_file + eoff + 4);
+      uint16_t cfps   = rdU16(g_file + eoff + 6);
+      if (fcount > 0 && aoff + (uint32_t)fcount * g_vertCount * 6 > size) continue;
+      g_clipOffset[g_clipCount] = aoff;
+      g_clipFrames[g_clipCount] = fcount;
+      g_clipFps[g_clipCount] = (cfps > 0) ? cfps : 24;
+      g_clipCount++;
+    }
+  }
+  if (g_clipCount == 0) {
+    // единственный клип из заголовка (совместимость с версией 1)
+    if (g_frameCount > 1 &&
+        g_animOffset + (uint32_t)g_frameCount * g_vertCount * 6 > size) {
+      g_frameCount = 1;                 // анимация обрезана — работаем без неё
+    }
+    g_clipOffset[0] = g_animOffset;
+    g_clipFrames[0] = g_frameCount;
+    g_clipFps[0] = (g_animFps > 0) ? g_animFps : 24;
+    g_clipCount = 1;
   }
 
   // --- рабочие буферы ---
@@ -256,12 +295,30 @@ bool model3dLoad(uint8_t index) {
 }
 
 // ---------------------------------------------------------------------------
+// Клипы анимации
+// ---------------------------------------------------------------------------
+uint8_t model3dClipCount() { return g_clipCount; }
+uint8_t model3dClipIndex() { return g_clipIndex; }
+
+void model3dSetClip(uint8_t clip) {
+  if (!g_file || g_clipCount == 0) return;
+  if (clip >= g_clipCount) clip = 0;
+  if (clip == g_clipIndex) return;
+  g_clipIndex = clip;
+  // поза пересчитывается по кадрам нового клипа
+  model3dSetTime(0.0f);
+}
+
+// ---------------------------------------------------------------------------
 // Кадр анимации
 // ---------------------------------------------------------------------------
 void model3dSetTime(float seconds) {
   if (!g_file) return;
 
-  if (g_frameCount <= 1) {
+  const uint16_t frameCount = g_clipFrames[g_clipIndex];
+  const uint32_t animOffset = g_clipOffset[g_clipIndex];
+
+  if (frameCount <= 1) {
     // статичная модель: базовый блок вершин
     for (uint16_t i = 0; i < g_vertCount; i++) {
       const uint8_t* v = g_file + g_vertexOffset + (uint32_t)i * g_vtxStride;
@@ -271,21 +328,21 @@ void model3dSetTime(float seconds) {
     return;
   }
 
-  float fps = (g_animFps > 0) ? (float)g_animFps : 24.0f;
-  float total = (float)g_frameCount / fps;
+  float fps = (g_clipFps[g_clipIndex] > 0) ? (float)g_clipFps[g_clipIndex] : 24.0f;
+  float total = (float)frameCount / fps;
   float t = seconds;
   t = fmodf(t, total);
   if (t < 0) t += total;
 
   float fpos = t * fps;
   uint16_t f0 = (uint16_t)fpos;
-  if (f0 >= g_frameCount) f0 = g_frameCount - 1;
+  if (f0 >= frameCount) f0 = frameCount - 1;
   uint16_t f1 = (uint16_t)(f0 + 1);
-  if (f1 >= g_frameCount) f1 = 0;
+  if (f1 >= frameCount) f1 = 0;
   float frac = fpos - (float)f0;
 
-  const uint8_t* b0 = g_file + g_animOffset + (uint32_t)f0 * g_vertCount * 6;
-  const uint8_t* b1 = g_file + g_animOffset + (uint32_t)f1 * g_vertCount * 6;
+  const uint8_t* b0 = g_file + animOffset + (uint32_t)f0 * g_vertCount * 6;
+  const uint8_t* b1 = g_file + animOffset + (uint32_t)f1 * g_vertCount * 6;
 
   for (uint16_t i = 0; i < g_vertCount; i++) {
     float x0 = (float)rdI16(b0 + (uint32_t)i * 6);

@@ -41,7 +41,9 @@
 #define SCENE_P_EDGE   5
 #define SCENE_P_DIST   6
 #define SCENE_P_EYEH   7
-#define SCENE_PARAM_COUNT 8
+#define SCENE_P_ZOOM   8   // приближение объекта, % от базового размера
+#define SCENE_P_CLIP   9   // клип анимации модели
+#define SCENE_PARAM_COUNT 10
 
 // Параметры отрисовки сцены
 struct SceneOptions {
@@ -49,13 +51,16 @@ struct SceneOptions {
   float   sizePct = 55.0f;             // размер объекта, % от радиуса корпуса
   uint8_t hue     = 0;                 // базовый оттенок (0..255)
   float   edgeMm  = 8.0f;              // ширина подсветки рёбер, мм
+  float   zoomPct = 100.0f;            // приближение объекта, % (25..300)
 };
 
 // Отрисовка сцены на боковую матрицу.
 //
 //   bodyToScene — поворот из системы корпуса в систему сцены (кватернион)
-//   eyeScene    — положение наблюдателя в системе сцены, мм
+//   eyeL, eyeR  — положения наблюдателя (левый и правый глаз) в системе
+//                 сцены, мм. При SCENE_BINOCULAR = 0 оба совпадают.
 //
 // Система сцены: X — влево от зрителя, Y — вверх, Z — наружу столбца 0.
 // Начало координат — центр лампы.
-void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene, const Vec3& eyeScene);
+void scene3dRender(const SceneOptions& opt, const Quat& bodyToScene,
+                   const Vec3& eyeL, const Vec3& eyeR);
