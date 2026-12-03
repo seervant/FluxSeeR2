@@ -99,7 +99,7 @@ def draw_number(pixels, x0, y0, text, color):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("folder", nargs="?", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..", "models", "fle3d"))
+        os.path.dirname(os.path.abspath(__file__)), "..", "models", "out"))
     ap.add_argument("--out", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "models", "montage.png"))
     ap.add_argument("--size", type=float, default=100.0)

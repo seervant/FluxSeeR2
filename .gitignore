@@ -21,11 +21,15 @@ tools/test2.fle3d
 tools/__pycache__/
 
 # Исходники 3D-моделей — это рабочие файлы, они большие (сотни МБ).
-# В репозитории лежат только готовые .fle3d (папка models/fle3d).
+# В репозитории лежат только готовые .fle3d (папка models/out).
 models/*.glb
 models/*.gltf
 models/*.bin
 models/*.zip
-models/out/
 models/src/
 models/mario__super_mario_64_rigged_animated/
+models/fle3d/
+# в models/out кладём только готовые модели — всё прочее игнорируем
+models/out/*
+!models/out/*.fle3d
+.aider*

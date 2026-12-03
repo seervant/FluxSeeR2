@@ -15,7 +15,7 @@ import fle3d
 import check_fle3d_render as R
 
 folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "models", "fle3d")
+    os.path.dirname(os.path.abspath(__file__)), "..", "models", "out")
 
 files = sorted(glob.glob(os.path.join(folder, "*.fle3d")))
 print("checking %d files in %s" % (len(files), folder))
