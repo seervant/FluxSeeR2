@@ -260,7 +260,7 @@ static void renderDiskPool(float fillFraction, float gx, float gy,
 // ---------------------------------------------------------------------------
 // Основной рендер
 // ---------------------------------------------------------------------------
-void renderEffect_Fluid() {
+static void renderEffect_Fluid() {
   prepareTrig();
 
   // --- Параметры ---
@@ -354,4 +354,26 @@ void renderEffect_Fluid() {
 
   // --- Верхний диск: бассейн жидкости ---
   renderDiskPool(fillPct / 100.0f, gx, gy, liquidColor, surfaceColor);
+}
+
+// ---------------------------------------------------------------------------
+// Класс эффекта
+// ---------------------------------------------------------------------------
+void EffectFluid::init() {
+  // При возврате к эффекту состояние должно быть «чистым»: пузырьки
+  // наполняются заново, пружина гравитации — в исходное положение.
+  liquid = LiquidPhysics3D();
+  for (uint8_t i = 0; i < MAX_BUBBLES; i++) {
+    bubbles[i].active = false;
+    bubbles[i].x = 0.0f;
+    bubbles[i].y = 0.0f;
+  }
+}
+
+void EffectFluid::update() {
+  // Параметры читаются прямо в render().
+}
+
+void EffectFluid::render() {
+  renderEffect_Fluid();
 }

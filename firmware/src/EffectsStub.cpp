@@ -3,7 +3,7 @@
 #include "Params.h"
 
 // ============================================================================
-// ЗАГЛУШКИ ЭФФЕКТОВ 2..6
+// ЗАГЛУШКИ ЭФФЕКТОВ 3 и 6
 //
 // Эти эффекты ещё не перенесены из проекта 0.2.1 и будут реализованы
 // по одному блоку. Пока рисуется узнаваемый маркер (бегущая точка по
@@ -48,17 +48,27 @@ static void placeholderRunner(uint8_t effectId, uint8_t hueBase) {
   diskAdd(ring, seg, color);}
 
 // Эффект 3 — Динамическая круговая радуга (заглушка)
-void renderEffect_RainbowCircle() {
+static void renderEffect_RainbowCircle() {
   placeholderRunner(EFFECT_RAINBOW_CIRCLE, 40);
 }
 
 
-// Эффект 5 — Спираль (заглушка)
-void renderEffect_Spiral() {
-  placeholderRunner(EFFECT_SPIRAL, 160);
+// Эффект 6 — Мячи в вакуме (заглушка)
+static void renderEffect_Balls() {
+  placeholderRunner(EFFECT_BALLS, 210);
 }
 
-// Эффект 6 — Мячи в вакууме (заглушка)
-void renderEffect_Balls() {
-  placeholderRunner(EFFECT_BALLS, 210);
+// ---------------------------------------------------------------------------
+// Классы эффектов
+// ---------------------------------------------------------------------------
+void EffectRainbowCircle::init() {}
+void EffectRainbowCircle::update() {}
+void EffectRainbowCircle::render() {
+  renderEffect_RainbowCircle();
+}
+
+void EffectBalls::init() {}
+void EffectBalls::update() {}
+void EffectBalls::render() {
+  renderEffect_Balls();
 }

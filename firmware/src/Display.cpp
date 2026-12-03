@@ -154,8 +154,8 @@ void displayRefresh() {
   // --- Строка 3: всего/текущий эффект + название ---
   display.setCursor(0, 24);
   display.printf("%d/%d ", (int)EFFECT_COUNT, (int)(eff + 1));
-  display.print(g_effects[eff].name);
-  if (!g_effects[eff].implemented) display.print("*");
+  display.print(effectName(eff));
+  if (!effectImplemented(eff)) display.print("*");
 
   // --- Строка 4: всего/текущий параметр + название + значение ---
   display.setCursor(0, 34);

@@ -679,7 +679,7 @@ static void lavaRenderDisk(LavaBlob& b, uint8_t baseHue) {
 // ---------------------------------------------------------------------------
 // Основной рендер
 // ---------------------------------------------------------------------------
-void renderEffect_Lava() {
+static void renderEffect_Lava() {
   const uint8_t eff = EFFECT_LAVA;
 
   // --- Параметры ---
@@ -739,4 +739,22 @@ void renderEffect_Lava() {
       if (b.areaScale > 2.2f) b.areaScale = 2.2f;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Класс эффекта
+// ---------------------------------------------------------------------------
+void EffectLava::init() {
+  // Сгустки лавы наполняются заново при каждом входе в эффект.
+  g_lavaCount = 0;
+  g_lavaLastMs = 0;
+  g_lavaLastSpread = -1;
+}
+
+void EffectLava::update() {
+  // Параметры читаются прямо в render().
+}
+
+void EffectLava::render() {
+  renderEffect_Lava();
 }

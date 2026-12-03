@@ -13,7 +13,7 @@
 // таблицу параметров и две независимые ленты.
 // ============================================================================
 
-void renderEffect_Static() {
+static void renderEffect_Static() {
   const uint8_t eff = EFFECT_STATIC;
 
   uint8_t colorParam = paramsFindByKind(eff, PK_COLOR);
@@ -23,4 +23,19 @@ void renderEffect_Static() {
 
   sideFill(color);
   diskFill(color);
+}
+
+// ---------------------------------------------------------------------------
+// Класс эффекта
+// ---------------------------------------------------------------------------
+void EffectStatic::init() {
+  // У статического эффекта нет состояния — готовить нечего.
+}
+
+void EffectStatic::update() {
+  // Параметры читаются прямо в render(): состояния между кадрами нет.
+}
+
+void EffectStatic::render() {
+  renderEffect_Static();
 }

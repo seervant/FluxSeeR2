@@ -115,7 +115,7 @@ static void eyePairInCalFrame(float distMm, float eyeHmm, Vec3& eyeL, Vec3& eyeR
 // ---------------------------------------------------------------------------
 // Эффект 8 — сцена привязана к гравитации
 // ---------------------------------------------------------------------------
-void renderEffect_SceneGravity() {
+static void renderEffect_SceneGravity() {
   const uint8_t eff = EFFECT_SCENE_GRAV;
 
   SceneOptions opt;
@@ -135,7 +135,7 @@ void renderEffect_SceneGravity() {
 // ---------------------------------------------------------------------------
 // Эффект 9 — сцена привязана к корпусу
 // ---------------------------------------------------------------------------
-void renderEffect_SceneBody() {
+static void renderEffect_SceneBody() {
   const uint8_t eff = EFFECT_SCENE_BODY;
 
   SceneOptions opt;
@@ -153,4 +153,24 @@ void renderEffect_SceneBody() {
   eyeR = bodyToCal.rotateInverse(eyeR);
 
   scene3dRender(opt, bodyToScene, eyeL, eyeR);
+}
+
+// ---------------------------------------------------------------------------
+// Класс эффекта (режимы 8 и 9)
+// ---------------------------------------------------------------------------
+void EffectScene3D::init() {
+  // Сцена читает модель с SD-карты при каждом кадре, отдельного состояния
+  // у эффекта нет.
+}
+
+void EffectScene3D::update() {
+  // Параметры читаются прямо в render().
+}
+
+void EffectScene3D::render() {
+  if (mode == EFFECT_SCENE_BODY) {
+    renderEffect_SceneBody();
+  } else {
+    renderEffect_SceneGravity();
+  }
 }
